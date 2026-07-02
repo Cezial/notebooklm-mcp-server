@@ -33,6 +33,24 @@ def _extract_bare_status(response_text: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _serialize_references(references) -> list[dict]:
+    """Flatten a chat AskResult's references into JSON-friendly citation dicts.
+
+    Each grounded answer carries the source passages it was built from; exposing
+    them lets callers trace every [n] marker back to a source_id and the exact
+    cited text, which is essential when reviewing documents for grounding.
+    """
+    out = []
+    for r in references or []:
+        out.append({
+            "citation_number": getattr(r, "citation_number", None),
+            "source_id": getattr(r, "source_id", None),
+            "cited_text": getattr(r, "cited_text", None),
+            "score": getattr(r, "score", None),
+        })
+    return out
+
+
 # ==================== Capture patch (upstream bug investigation) ====================
 # Monkey-patch _parse_ask_response_with_references to (1) dump raw response_text
 # when parser fails (empty answer) for failing-sample collection, and (2) extract
@@ -142,14 +160,28 @@ async def get_notebook_summary(notebook_id: str) -> str:
 
 @mcp.tool
 async def list_sources(notebook_id: str) -> list[dict]:
-    """List all sources in a notebook.
+    """List all sources in a notebook with their type and processing status.
 
     Args:
         notebook_id: ID of the notebook
+
+    Returns:
+        List of {id, title, kind, status, is_ready}. `kind` is the source type
+        (pdf, markdown, web_page, ...); `status` is READY/PROCESSING/ERROR/...;
+        `is_ready` is True once NotebookLM has finished indexing the source.
     """
     async with await get_client() as client:
         sources = await client.sources.list(notebook_id)
-        return [{"id": s.id, "title": s.title} for s in sources]
+        return [
+            {
+                "id": s.id,
+                "title": s.title,
+                "kind": getattr(getattr(s, "kind", None), "value", None) or str(getattr(s, "kind", "")),
+                "status": getattr(getattr(s, "status", None), "name", None) or str(getattr(s, "status", "")),
+                "is_ready": getattr(s, "is_ready", None),
+            }
+            for s in sources
+        ]
 
 
 @mcp.tool
@@ -262,6 +294,73 @@ _MIN_CHARS_BY_KIND = {
 _DEFAULT_MIN_CHARS = 100
 
 
+async def _verify_source(
+    client, notebook_id: str, source_id: str, expected_min_chars: int | None
+) -> dict:
+    """Core ingestion check for one source, using an already-open client.
+
+    Shared by verify_source_ingestion (single) and verify_all_sources (batch)
+    so both apply identical thresholds and verdict logic.
+    """
+    try:
+        ft = await client.sources.get_fulltext(notebook_id, source_id)
+    except Exception as e:
+        logger.warning("[VERIFY] get_fulltext failed for %s: %s", source_id, e)
+        return {
+            "source_id": source_id,
+            "title": None,
+            "kind": None,
+            "char_count": 0,
+            "threshold": expected_min_chars,
+            "has_guide": False,
+            "summary_preview": "",
+            "keywords": [],
+            "verdict": "unknown",
+            "error": str(e),
+        }
+
+    kind = getattr(ft.kind, "value", None) or str(ft.kind)
+    threshold = (
+        expected_min_chars
+        if expected_min_chars is not None
+        else _MIN_CHARS_BY_KIND.get(kind, _DEFAULT_MIN_CHARS)
+    )
+    char_count = ft.char_count or len(ft.content or "")
+
+    # AI Source Guide is generated asynchronously and may not exist yet.
+    summary = ""
+    keywords: list[str] = []
+    has_guide = False
+    try:
+        guide = await client.sources.get_guide(notebook_id, source_id)
+        summary = (guide.summary or "").strip()
+        keywords = list(guide.keywords or ())
+        has_guide = bool(summary)
+    except Exception as e:
+        logger.info("[VERIFY] get_guide unavailable for %s: %s", source_id, e)
+
+    if char_count == 0:
+        verdict = "empty"
+    elif char_count < threshold:
+        verdict = "truncated"
+    elif not has_guide:
+        verdict = "empty_guide"
+    else:
+        verdict = "ok"
+
+    return {
+        "source_id": source_id,
+        "title": ft.title,
+        "kind": kind,
+        "char_count": char_count,
+        "threshold": threshold,
+        "has_guide": has_guide,
+        "summary_preview": summary[:200],
+        "keywords": keywords,
+        "verdict": verdict,
+    }
+
+
 @mcp.tool
 async def verify_source_ingestion(
     notebook_id: str,
@@ -288,62 +387,117 @@ async def verify_source_ingestion(
         "empty_guide" | "unknown").
     """
     async with await get_client() as client:
-        try:
-            ft = await client.sources.get_fulltext(notebook_id, source_id)
-        except Exception as e:
-            logger.warning("[VERIFY] get_fulltext failed for %s: %s", source_id, e)
-            return {
-                "source_id": source_id,
-                "title": None,
-                "kind": None,
-                "char_count": 0,
-                "threshold": expected_min_chars,
-                "has_guide": False,
-                "summary_preview": "",
-                "keywords": [],
-                "verdict": "unknown",
-                "error": str(e),
-            }
+        return await _verify_source(client, notebook_id, source_id, expected_min_chars)
 
-        kind = getattr(ft.kind, "value", None) or str(ft.kind)
-        threshold = (
-            expected_min_chars
-            if expected_min_chars is not None
-            else _MIN_CHARS_BY_KIND.get(kind, _DEFAULT_MIN_CHARS)
+
+@mcp.tool
+async def verify_all_sources(
+    notebook_id: str,
+    expected_min_chars: int | None = None,
+) -> dict:
+    """Verify ingestion of EVERY source in a notebook in one call.
+
+    Runs the same check as verify_source_ingestion across all sources and
+    returns a per-source result plus a summary count by verdict. Use after
+    adding a batch of documents to a phase-review notebook to confirm nothing
+    was truncated or dropped before asking questions.
+
+    Args:
+        notebook_id: ID of the notebook
+        expected_min_chars: Optional override applied to every source. If
+            omitted, per-file-type defaults are used (see verify_source_ingestion).
+
+    Returns:
+        dict with total, summary (count per verdict), and results (list of
+        per-source dicts as returned by verify_source_ingestion).
+    """
+    async with await get_client() as client:
+        sources = await client.sources.list(notebook_id)
+        results = []
+        for s in sources:
+            r = await _verify_source(client, notebook_id, s.id, expected_min_chars)
+            r["title"] = r.get("title") or s.title
+            results.append(r)
+        summary: dict[str, int] = {}
+        for r in results:
+            summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
+        return {"total": len(results), "summary": summary, "results": results}
+
+
+@mcp.tool
+async def add_and_verify(
+    notebook_id: str,
+    file_path: str,
+    expected_min_chars: int | None = None,
+    wait_timeout: float = 120.0,
+) -> dict:
+    """Add a local file as a source, wait for processing, then verify ingestion.
+
+    Combines add_source_file (wait=True) + verify_source_ingestion into one
+    call so you can confirm a document landed fully in a single step. See
+    add_source_file for how to make host files visible at /uploads.
+
+    Args:
+        notebook_id: ID of the notebook
+        file_path: Absolute path INSIDE the container (e.g. /uploads/01-TRS.md)
+        expected_min_chars: Optional min char_count override (see
+            verify_source_ingestion for per-file-type defaults)
+        wait_timeout: Maximum seconds to wait for processing (default 120)
+
+    Returns:
+        The verify_source_ingestion result dict for the newly added source.
+    """
+    async with await get_client() as client:
+        source = await client.sources.add_file(
+            notebook_id, file_path, wait=True, wait_timeout=wait_timeout
         )
-        char_count = ft.char_count or len(ft.content or "")
+        result = await _verify_source(client, notebook_id, source.id, expected_min_chars)
+        result["title"] = result.get("title") or source.title
+        return result
 
-        # AI Source Guide is generated asynchronously and may not exist yet.
-        summary = ""
-        keywords: list[str] = []
-        has_guide = False
-        try:
-            guide = await client.sources.get_guide(notebook_id, source_id)
-            summary = (guide.summary or "").strip()
-            keywords = list(guide.keywords or ())
-            has_guide = bool(summary)
-        except Exception as e:
-            logger.info("[VERIFY] get_guide unavailable for %s: %s", source_id, e)
 
-        if char_count == 0:
-            verdict = "empty"
-        elif char_count < threshold:
-            verdict = "truncated"
-        elif not has_guide:
-            verdict = "empty_guide"
-        else:
-            verdict = "ok"
+@mcp.tool
+async def get_source_fulltext(
+    notebook_id: str,
+    source_id: str,
+    max_chars: int = 5000,
+    output_format: str = "text",
+) -> dict:
+    """Read the full text NotebookLM indexed for a source.
 
+    Returns the actual indexed content so you can compare it against the
+    original document and confirm nothing was lost during extraction. The
+    content is truncated to max_chars to avoid flooding the caller's context;
+    char_count reports the true total length.
+
+    Args:
+        notebook_id: ID of the notebook
+        source_id: ID of the source
+        max_chars: Maximum characters of content to return (default 5000).
+            Pass 0 for no truncation (use with care — sources can be large).
+        output_format: "text" (flattened plaintext) or "markdown" (preserves
+            headings/tables/links; requires the notebooklm-py[markdown] extra).
+
+    Returns:
+        dict with source_id, title, kind, char_count, truncated (bool), and
+        content (possibly truncated to max_chars).
+    """
+    async with await get_client() as client:
+        ft = await client.sources.get_fulltext(
+            notebook_id, source_id, output_format=output_format
+        )
+        content = ft.content or ""
+        char_count = ft.char_count or len(content)
+        truncated = bool(max_chars and len(content) > max_chars)
+        if truncated:
+            content = content[:max_chars]
         return {
             "source_id": source_id,
             "title": ft.title,
-            "kind": kind,
+            "kind": getattr(ft.kind, "value", None) or str(ft.kind),
             "char_count": char_count,
-            "threshold": threshold,
-            "has_guide": has_guide,
-            "summary_preview": summary[:200],
-            "keywords": keywords,
-            "verdict": verdict,
+            "truncated": truncated,
+            "content": content,
         }
 
 
@@ -429,6 +583,7 @@ async def ask_notebook(
                     "conversation_id": last_result.conversation_id,
                     "turn_number": last_result.turn_number,
                     "attempts": attempt + 1,
+                    "citations": _serialize_references(getattr(last_result, "references", None)),
                 }
             # Empty answer — distinguish deterministic server rejection vs transient parser miss.
             status = _last_parse_status.get()

@@ -10,17 +10,17 @@ Built and maintained by [cezial](#).
 
 ## Status
 
-**Beta.** Used in production internally for design review workflows (`ask_notebook` + `add_source_file`). 25 MCP tools. Defensive retry on transient parser fails. See [Known issues](#known-issues).
+**Beta.** Used in production internally for design review workflows (`ask_notebook` + `add_source_file`). 28 MCP tools. Defensive retry on transient parser fails. See [Known issues](#known-issues).
 
 ## Features
 
-25 MCP tools covering the full NotebookLM API surface:
+28 MCP tools covering the full NotebookLM API surface:
 
 | Category | Tools |
 |---|---|
 | **Notebook management** | `list_notebooks`, `create_notebook`, `rename_notebook`, `delete_notebook`, `get_notebook_summary` |
-| **Sources** | `list_sources`, `add_source_url`, `add_source_text`, `add_source_file`, `wait_for_source_ready`, `delete_source`, `verify_source_ingestion` |
-| **Chat** | `ask_notebook` (with auto-retry on empty answer), `get_conversation_history` |
+| **Sources** | `list_sources`, `add_source_url`, `add_source_text`, `add_source_file`, `add_and_verify`, `wait_for_source_ready`, `delete_source`, `verify_source_ingestion`, `verify_all_sources`, `get_source_fulltext` |
+| **Chat** | `ask_notebook` (auto-retry + citations), `get_conversation_history` |
 | **Research** | `web_research` |
 | **AI artifacts** | `generate_audio_overview`, `generate_video_overview`, `generate_slide_deck`, `generate_mind_map`, `generate_infographic`, `generate_quiz`, `generate_flashcards`, `generate_report`, `generate_data_table` |
 | **Sharing** | `share_notebook` |
@@ -107,7 +107,7 @@ Environment variables (set in `docker-compose.yml` or `.env`):
 ┌──────────────────────────────┐
 │ notebooklm-mcp-server         │
 │ ┌──────────────────────────┐ │
-│ │ FastMCP (25 @mcp.tool)   │ │
+│ │ FastMCP (28 @mcp.tool)   │ │
 │ └─────────┬────────────────┘ │
 │           ▼                   │
 │ ┌──────────────────────────┐ │
