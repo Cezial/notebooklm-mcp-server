@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from fastmcp import FastMCP
 from notebooklm import NotebookLMClient
+from notebooklm.exceptions import ChatResponseParseError
 import notebooklm._chat as _chat_module
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -114,14 +115,16 @@ async def rename_notebook(notebook_id: str, new_title: str) -> dict:
 
 
 @mcp.tool
-async def delete_notebook(notebook_id: str) -> bool:
+async def delete_notebook(notebook_id: str) -> dict:
     """Delete a notebook permanently.
 
     Args:
         notebook_id: ID of the notebook to delete
     """
     async with await get_client() as client:
-        return await client.notebooks.delete(notebook_id)
+        # notebooklm-py >=0.7.0: delete() is idempotent and returns None.
+        await client.notebooks.delete(notebook_id)
+        return {"success": True, "notebook_id": notebook_id}
 
 
 @mcp.tool
@@ -187,10 +190,10 @@ async def add_source_file(
 
     Args:
         notebook_id: ID of the notebook
-        file_path: Absolute path to the file INSIDE the container. The default
-            compose only mounts ~/.notebooklm:/auth — to upload host files,
-            mount the host directory in docker-compose.yml (e.g.
-            "~/Documents:/host-docs:ro") and pass paths like /host-docs/foo.pdf.
+        file_path: Absolute path to the file INSIDE the container. The compose
+            file mounts the host directory ~/notebooklm-uploads at /uploads —
+            put your file there and pass a path like /uploads/foo.pdf. To use a
+            different host directory, add another volume in docker-compose.yml.
         wait: If True, wait for the source to finish processing before returning.
         wait_timeout: Maximum seconds to wait when wait=True (default 120).
     """
@@ -222,7 +225,7 @@ async def wait_for_source_ready(
 
 
 @mcp.tool
-async def delete_source(notebook_id: str, source_id: str) -> bool:
+async def delete_source(notebook_id: str, source_id: str) -> dict:
     """Delete a source from a notebook.
 
     Args:
@@ -230,7 +233,118 @@ async def delete_source(notebook_id: str, source_id: str) -> bool:
         source_id: ID of the source to delete
     """
     async with await get_client() as client:
-        return await client.sources.delete(notebook_id, source_id)
+        # notebooklm-py >=0.7.0: delete() is idempotent and returns None.
+        await client.sources.delete(notebook_id, source_id)
+        return {"success": True, "source_id": source_id}
+
+
+# Minimum indexed char_count (per SourceType) to consider a source fully
+# ingested. Rich documents should extract substantial text; short-form or
+# media sources get lower/zero thresholds. Keys are SourceType string values
+# (notebooklm._types.sources.SourceType). Unknown kinds fall back to 100.
+_MIN_CHARS_BY_KIND = {
+    "pdf": 500,
+    "docx": 500,
+    "epub": 500,
+    "google_docs": 200,
+    "google_slides": 200,
+    "google_spreadsheet": 200,
+    "web_page": 200,
+    "youtube": 100,
+    "csv": 50,
+    "pasted_text": 50,
+    "markdown": 50,
+    "image": 0,
+    "media": 0,
+    "google_drive_audio": 0,
+    "google_drive_video": 0,
+}
+_DEFAULT_MIN_CHARS = 100
+
+
+@mcp.tool
+async def verify_source_ingestion(
+    notebook_id: str,
+    source_id: str,
+    expected_min_chars: int | None = None,
+) -> dict:
+    """Verify a source was fully ingested by NotebookLM.
+
+    Checks the indexed full-text length and whether an AI Source Guide
+    (summary + keywords) was generated. Use this to catch sources that were
+    added but only partially extracted — e.g. multi-column PDFs where columns
+    are dropped — before relying on them in ask_notebook.
+
+    Args:
+        notebook_id: ID of the notebook
+        source_id: ID of the source (from add_source_* / list_sources)
+        expected_min_chars: Minimum indexed char_count to consider the source
+            fully ingested. If omitted, a per-file-type default is used
+            (PDF/DOCX/EPUB=500; docs/slides/web=200; csv/text/markdown=50).
+
+    Returns:
+        dict with source_id, title, kind, char_count, threshold, has_guide,
+        summary_preview, keywords, and verdict ("ok" | "truncated" | "empty" |
+        "empty_guide" | "unknown").
+    """
+    async with await get_client() as client:
+        try:
+            ft = await client.sources.get_fulltext(notebook_id, source_id)
+        except Exception as e:
+            logger.warning("[VERIFY] get_fulltext failed for %s: %s", source_id, e)
+            return {
+                "source_id": source_id,
+                "title": None,
+                "kind": None,
+                "char_count": 0,
+                "threshold": expected_min_chars,
+                "has_guide": False,
+                "summary_preview": "",
+                "keywords": [],
+                "verdict": "unknown",
+                "error": str(e),
+            }
+
+        kind = getattr(ft.kind, "value", None) or str(ft.kind)
+        threshold = (
+            expected_min_chars
+            if expected_min_chars is not None
+            else _MIN_CHARS_BY_KIND.get(kind, _DEFAULT_MIN_CHARS)
+        )
+        char_count = ft.char_count or len(ft.content or "")
+
+        # AI Source Guide is generated asynchronously and may not exist yet.
+        summary = ""
+        keywords: list[str] = []
+        has_guide = False
+        try:
+            guide = await client.sources.get_guide(notebook_id, source_id)
+            summary = (guide.summary or "").strip()
+            keywords = list(guide.keywords or ())
+            has_guide = bool(summary)
+        except Exception as e:
+            logger.info("[VERIFY] get_guide unavailable for %s: %s", source_id, e)
+
+        if char_count == 0:
+            verdict = "empty"
+        elif char_count < threshold:
+            verdict = "truncated"
+        elif not has_guide:
+            verdict = "empty_guide"
+        else:
+            verdict = "ok"
+
+        return {
+            "source_id": source_id,
+            "title": ft.title,
+            "kind": kind,
+            "char_count": char_count,
+            "threshold": threshold,
+            "has_guide": has_guide,
+            "summary_preview": summary[:200],
+            "keywords": keywords,
+            "verdict": verdict,
+        }
 
 
 # ==================== Chat & Research ====================
@@ -280,9 +394,35 @@ async def ask_notebook(
         conv_id = conversation_id or await client.chat.get_conversation_id(notebook_id)
         last_result = None
         for attempt in range(max_retries):
-            last_result = await client.chat.ask(
-                notebook_id, question, source_ids=source_ids, conversation_id=conv_id
-            )
+            try:
+                last_result = await client.chat.ask(
+                    notebook_id, question, source_ids=source_ids, conversation_id=conv_id
+                )
+            except ChatResponseParseError as e:
+                # notebooklm-py >=0.7.0 raises here (instead of returning an empty
+                # answer as <=0.4.0 did) when the response has no parseable chunks
+                # — e.g. the prompt exceeded Google's input size limit, or the
+                # server returned an empty body. Retrying the same request won't
+                # help, so surface a graceful, actionable result instead of
+                # letting the raw parser error bubble up as a tool error.
+                logger.warning(
+                    "ask_notebook parse error (attempt %d) for notebook %s: %s",
+                    attempt + 1, notebook_id, e,
+                )
+                return {
+                    "answer": "",
+                    "conversation_id": conv_id,
+                    "turn_number": 0,
+                    "attempts": attempt + 1,
+                    "error": "chat_response_parse_error",
+                    "hint": (
+                        "NotebookLM returned no parseable answer. This usually means "
+                        "the prompt exceeded Google's input size limit or the server "
+                        "returned an empty response. Shorten the prompt, split it into "
+                        "smaller asks, or paste into the NotebookLM web UI for very "
+                        "large queries."
+                    ),
+                }
             if last_result.answer and last_result.answer.strip():
                 return {
                     "answer": last_result.answer,

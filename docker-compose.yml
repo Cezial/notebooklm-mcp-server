@@ -8,10 +8,16 @@ services:
     security_opt:
       - no-new-privileges:true
 
-    # Volumes - mount Google auth cookies read-only + capture dumps writable
+    # Volumes:
+    #  - auth mounted read-write so notebooklm-py can persist refreshed PSIDTS
+    #    tokens back to storage_state.json (avoids repeated cold-start recovery)
+    #  - capture dumps writable for parser bug samples
+    #  - host uploads read-only: put files in ~/notebooklm-uploads on the host,
+    #    reference them as /uploads/<file> in add_source_file
     volumes:
-      - ~/.notebooklm:/auth:ro
+      - ~/.notebooklm:/auth:rw
       - ./dumps:/app/dumps
+      - ~/notebooklm-uploads:/uploads:ro
 
     # Environment
     environment:
