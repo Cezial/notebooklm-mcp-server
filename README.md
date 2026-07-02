@@ -126,10 +126,18 @@ Environment variables (set in `docker-compose.yml` or `.env`):
 
 ## Uploading local files
 
-`add_source_file` reads paths **inside the container**. The compose file mounts the host directory `~/notebooklm-uploads` at `/uploads` (read-only), so:
+**Prefer `add_source_file` over `add_source_text` for documents.** `add_source_text`
+requires the full document text to pass through the calling agent's context first,
+which costs tokens and risks the agent silently truncating or summarizing large
+files instead of sending them verbatim. `add_source_file` streams the file straight
+from host → container → NotebookLM without going through the agent, so the content
+arrives intact. Reserve `add_source_text` for short snippets you type inline.
 
-1. Put your file on the host: `cp report.pdf ~/notebooklm-uploads/`
-2. Add it as a source with the container path: `add_source_file(notebook_id, "/uploads/report.pdf")`
+`add_source_file` reads paths **inside the container**. The compose file mounts the
+host directory `~/notebooklm-uploads` at `/uploads` (read-only), so:
+
+1. Put your file on the host: `cp 01-TRS.md ~/notebooklm-uploads/`
+2. Add it as a source with the container path: `add_source_file(notebook_id, "/uploads/01-TRS.md")`
 3. Optionally confirm extraction with `verify_source_ingestion(notebook_id, source_id)` — it reports the indexed `char_count`, whether an AI Source Guide was generated, and a `verdict` (`ok` / `truncated` / `empty` / `empty_guide`). Useful to catch multi-column PDFs where a column was dropped during extraction.
 
 To use a different host directory, edit the `/uploads` volume in `docker-compose.yml`.
