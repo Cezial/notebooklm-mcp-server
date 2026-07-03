@@ -93,8 +93,48 @@ if os.getenv("CAPTURE_DUMPS", "1") == "1":
 mcp = FastMCP("NotebookLM")
 
 
-async def get_client() -> NotebookLMClient:
-    return await NotebookLMClient.from_storage(path=AUTH_PATH)
+# Process-wide shared client. Creating a client costs ~500ms (reads storage,
+# sets up the HTTP kernel), so every tool call reusing one fresh client per
+# request wasted that setup and prevented the library's per-client concurrency
+# control (max_concurrent_rpcs semaphore) from applying across calls. We create
+# and enter the client once, then hand the same instance to every tool.
+_shared_ctx = None          # the _FromStorageContext (kept open for process life)
+_shared_client = None       # the entered NotebookLMClient
+_client_lock = asyncio.Lock()
+
+
+class _SharedClientHandle:
+    """Async-context wrapper so tools keep using `async with await get_client()`
+    unchanged, while __aexit__ is a no-op — the shared client is NOT closed
+    when a tool's `async with` block ends; it lives for the server's lifetime.
+    """
+
+    def __init__(self, client: NotebookLMClient):
+        self._client = client
+
+    async def __aenter__(self) -> NotebookLMClient:
+        return self._client
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+
+async def get_client() -> _SharedClientHandle:
+    """Return a handle to the process-wide shared NotebookLMClient.
+
+    The client is created and entered lazily on first use (guarded by a lock so
+    concurrent first calls don't race), then reused. If the client ever dies,
+    the container healthcheck + `restart: unless-stopped` recreates the process.
+    """
+    global _shared_ctx, _shared_client
+    if _shared_client is None:
+        async with _client_lock:
+            if _shared_client is None:
+                ctx = NotebookLMClient.from_storage(path=AUTH_PATH)
+                client = await ctx.__aenter__()
+                _shared_ctx, _shared_client = ctx, client
+                logger.info("[CLIENT] shared NotebookLMClient initialized")
+    return _SharedClientHandle(_shared_client)
 
 
 # ==================== Notebook Management ====================
