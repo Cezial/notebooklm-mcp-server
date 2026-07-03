@@ -345,6 +345,15 @@ server = [
 ]
 
 [[package]]
+name = "filelock"
+version = "3.29.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/dc/be6cbe99670cd6e4ad387123647cb08e0c32975e223f82551e914c5568a6/filelock-3.29.4.tar.gz", hash = "sha256:10cdb3656fc44541cdf30652a93fb10ec6b05325620eb316bd26893e4201538a", size = 63028, upload-time = "2026-06-13T16:12:00.744Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/13/37/a065dc3bd6e49423a6532c642ca7378d3f467b1ef44c2800c937af7f9739/filelock-3.29.4-py3-none-any.whl", hash = "sha256:dac1648087d5115554850d113e7dd8c83ab2d38e3435dde2d4f163847e57b767", size = 42757, upload-time = "2026-06-13T16:11:59.582Z" },
+]
+
+[[package]]
 name = "greenlet"
 version = "3.3.2"
 source = { registry = "https://pypi.org/simple" }
@@ -632,7 +641,7 @@ wheels = [
 
 [[package]]
 name = "notebooklm-mcp-server"
-version = "0.1.1"
+version = "0.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastmcp" },
@@ -647,23 +656,24 @@ auth = [
 [package.metadata]
 requires-dist = [
     { name = "fastmcp", specifier = ">=3.3.1" },
-    { name = "notebooklm-py", extras = ["browser"], specifier = ">=0.4.0" },
+    { name = "notebooklm-py", extras = ["browser"], specifier = ">=0.7.2" },
     { name = "notebooklm-py", extras = ["browser"], marker = "extra == 'auth'" },
 ]
 provides-extras = ["auth"]
 
 [[package]]
 name = "notebooklm-py"
-version = "0.4.0"
+version = "0.7.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
+    { name = "filelock" },
     { name = "httpx" },
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/92/7c/b3bc441db03c0dcb82ac90f2724b021110ff3e4f8898447cac8ccc600e8b/notebooklm_py-0.4.0.tar.gz", hash = "sha256:fd4ea614bfc53d124341bb49bce7ea81b35ffd993e94b9293d6e64d5786d9679", size = 8089539, upload-time = "2026-05-09T13:31:02.23Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7c/89/672857229ffb5cbb8c9efdbbe36aa8e4dcf6ceee713af16a6ffde3e2c785/notebooklm_py-0.7.3.tar.gz", hash = "sha256:918bcd67eae877ec33565d7988501a58fd582fd63f19c6480223af95f065a5e3", size = 10977414, upload-time = "2026-06-30T01:10:59.009Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/67/18/d52664f0153c823478a10e005a146b6129f6e976ad68e85b03130233dffc/notebooklm_py-0.4.0-py3-none-any.whl", hash = "sha256:b413108e741e91b3b62d4d2c1acd46ca9cdfa415af6bfb391edd917d91c5819c", size = 204553, upload-time = "2026-05-09T13:31:00.072Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/ae/0132b7ca94cf256629db96aaa99893d4aa60410ea74bf85ce82a28108cfc/notebooklm_py-0.7.3-py3-none-any.whl", hash = "sha256:65ed6cc1d8420f65b74ab3fa85aa602307a8c6bb483c6573eed903b847532128", size = 790452, upload-time = "2026-06-30T01:10:56.889Z" },
 ]
 
 [package.optional-dependencies]
